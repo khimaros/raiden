@@ -109,7 +109,12 @@ defaults are small.
    `member_rename` cold boots with two member images swapped between slots (each
    disk carries a serial, so its by-id link follows the image) and checks that
    doctor stays clean, a kernel name that now means another member is refused,
-   and replace by by-id link targets the physical disk.
+   and replace by by-id link targets the physical disk. `crypt_names_switch` takes
+   an installed system to index names and back through `doctor --fix` and a cold
+   boot, with one initrd rebuild per switch. `crossed_names` swaps two members'
+   open names and crypttab entries and checks that doctor untangles them.
+   `held_name` holds a wanted name with an unrelated device and checks that the
+   fix refuses before changing crypttab or any mapping.
 4. 4/4 corruption + `raiden rescue` from the livecd.
 5. boot/esp destruction (`corrupt_efiboot`), run separately on a fresh install
    (`make test-vm-boot`) so its boot result is not confounded by the above.

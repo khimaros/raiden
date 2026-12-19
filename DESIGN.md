@@ -69,7 +69,11 @@ slot). dm-integrity devices are the exception: the boot-time udev rule names the
 `%k_int`, so `int_name` follows the current node. when doctor renames a live
 mapping it walks the partition's sysfs holders to the device with a `CRYPT-LUKS`
 dm uuid: on aead stacks the partition's own holder is cryptsetup's `<name>_dif`
-(`CRYPT-SUBDEV-`), which is renamed along with it. `--disks` arguments go through
+(`CRYPT-SUBDEV-`), which is renamed along with it. a wanted name another member
+still holds goes through a `raiden-tmp-` name (which keeps the `_dif` pairing, so
+an interrupted swap finishes on the next run), a name held outside the members
+refuses the plan, and the renames precede the crypttab write so a refusal leaves
+crypttab matching the initrds. `--disks` arguments go through
 `Layout::member_for`, which accepts a label, a current node, or an id path, and
 refuses a label that is now another member's node (either reading could be the
 wrong physical disk).

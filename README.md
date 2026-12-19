@@ -234,8 +234,11 @@ manifest (`[disks.ids]`) and finds the disk through it. on an install that
 predates this, doctor derives the ids from crypttab's luks uuids and judges every
 check against them; `doctor --fix` records them in the manifest, rebuilds every
 initrd, runs `raiden sync boot`, and reads each initrd's crypttab back to confirm
-it unlocks every member. the crypttab fix runs the same rebuild + sync + verify
-after rewriting crypttab (and renames the open mappings to match).
+it unlocks every member. the crypttab fix renames the open mappings to match the
+layout, then rewrites crypttab and runs the same rebuild + sync + verify. members
+open under each other's names swap through a temporary name; a wanted name held by
+a device outside the array stops the fix before anything changes. rows that need
+the same repair share one prompt and one run.
 
 introspection:
 
@@ -301,7 +304,7 @@ dm-crypt mapper names default to each member's install-time partition name
 `[disks] crypt_names = "index"` to name them by member position instead
 (`raiden0_crypt`, `raiden1_crypt`, ...); a disk swapped in by `replace --with`
 then takes over its slot's name. switching an installed system means editing the
-manifest, then `raiden doctor --fix` rewrites crypttab, renames the open mappings,
+manifest, then `raiden doctor --fix` renames the open mappings, rewrites crypttab,
 and rebuilds + verifies the initrds.
 
 after install, the resolved truth (stack, level, members and their by-id links,

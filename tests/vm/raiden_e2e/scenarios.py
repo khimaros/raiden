@@ -60,6 +60,11 @@ def _doctor_status(out: str, name: str) -> str:
     return m.group(1) if m else "absent"
 
 
+def _initrd_builds(out: str) -> int:
+    """how many initramfs images update-initramfs generated in this output."""
+    return out.count("update-initramfs: Generating ")
+
+
 class Session:
     def __init__(self, vm, console, cfg, report):
         self.vm = vm
@@ -521,9 +526,14 @@ def crypt_names_switch(s: Session) -> None:
             check=True,
         )
         _, out = s.raiden("doctor --fix --dry-run")
-        shown = re.search(rf"dmsetup rename \S+_dif {want}_dif", out) is not None
-        s.report.add(scen, f"{names} preview", PASS if shown else FAIL, _tail(out))
-        s.raiden("doctor --fix --yes", timeout=900)
+        renames = len(re.findall(r"^\s+dmsetup rename ", out, re.MULTILINE))
+        once = renames == 2 * len(s.members())
+        shown = once and re.search(rf"dmsetup rename \S+_dif {want}_dif", out) is not None
+        s.report.add(scen, f"{names} preview", PASS if shown else FAIL, f"{renames} renames")
+        _, out = s.raiden("doctor --fix --yes", timeout=900)
+        # every crypttab row and the initrd checks share a single rebuild.
+        builds = _initrd_builds(out)
+        s.report.add(scen, f"{names} rebuilds", PASS if builds == 1 else FAIL, str(builds))
         rc, out = s.c.run(f"cryptsetup status {want} && dmsetup info -c -o name,uuid", timeout=30)
         crypt = rc == 0 and "is active" in out and f"{want}_dif" in out
         s.report.add(scen, f"{names} rename", PASS if crypt else FAIL, _tail(out))
@@ -536,6 +546,65 @@ def crypt_names_switch(s: Session) -> None:
 
     switch("index", "raiden0_crypt")
     switch("kernel", f"{first}3_crypt")
+
+
+def crossed_names(s: Session) -> None:
+    """swap two members' open names and crypttab entries, as a boot from a crossed
+    crypttab leaves them: each wanted name is held by the other member, so doctor
+    has to rename through a temporary name, and every name must end up on its own
+    partition."""
+    scen = "crossed names"
+    a, b = s.members()[:2]
+    ca, cb = f"{a}3_crypt", f"{b}3_crypt"
+    for x in ("", "_dif"):
+        swap = (f"{ca}{x} crossed{x}", f"{cb}{x} {ca}{x}", f"crossed{x} {cb}{x}")
+        s.c.run(" && ".join(f"dmsetup rename {r}" for r in swap), check=True)
+    s.c.run(
+        f"sed -i 's/^{ca} /crossed /; s/^{cb} /{ca} /; s/^crossed /{cb} /' /etc/crypttab",
+        check=True,
+    )
+    _, out = s.raiden("doctor --fix --yes", timeout=900)
+    st = _doctor_status(out, "crypttab")
+    s.report.add(scen, "fix", PASS if st == "fixed" else FAIL, st)
+    for d in (a, b):
+        _, out = s.c.run(f"dmsetup deps -o devname {d}3_crypt_dif", timeout=30)
+        s.report.add(scen, f"{d} mapping", PASS if f"({d}3)" in out else FAIL, _tail(out))
+    s.restart()
+    rc, out = s.raiden("doctor")
+    ok = rc == 0 and _doctor_status(out, "crypttab") == "ok"
+    s.report.add(scen, "boot", PASS if ok else FAIL, _tail(out))
+
+
+def held_name(s: Session) -> None:
+    """a wanted name held by an unrelated device stops the crypttab fix before it
+    changes anything: crypttab stays in step with the initrds that unlock the next
+    boot, and no member is left half renamed."""
+    scen = "held name"
+    want = "raiden0_crypt"
+    first = f"{s.members()[0]}3_crypt"
+
+    def set_names(names: str) -> None:
+        s.c.run(
+            rf"sed -i 's/^crypt_names = .*/crypt_names = \"{names}\"/' {' '.join(MANIFESTS)}",
+            check=True,
+        )
+
+    before = s.c.run("md5sum /etc/crypttab", timeout=30)[1]
+    set_names("index")
+    s.c.run(f"dmsetup create {want} --table '0 8 zero'", check=True)
+    try:
+        _, out = s.raiden("doctor --fix --yes", timeout=900)
+        refused = "outside the members" in out
+        s.report.add(scen, "refused", PASS if refused else FAIL, _tail(out))
+        same = s.c.run("md5sum /etc/crypttab", timeout=30)[1] == before
+        s.report.add(scen, "crypttab untouched", PASS if same else FAIL, before.strip())
+        rc, _ = s.c.run(f"test -b /dev/mapper/{first}", timeout=30)
+        s.report.add(scen, "mapping untouched", PASS if rc == 0 else FAIL, first)
+    finally:
+        s.c.run(f"dmsetup remove {want}", check=True)
+        set_names("kernel")
+    rc, out = s.raiden("doctor")
+    s.report.add(scen, "restored", PASS if rc == 0 else FAIL, _tail(out))
 
 
 # every in-place scenario, in run order. selectable individually with --scenario.
@@ -551,6 +620,8 @@ INPLACE = [
     doctor_fix,
     member_rename,
     crypt_names_switch,
+    crossed_names,
+    held_name,
 ]
 
 # the default bundled run is resilience-only: the sysbench benchmark is opt-in
@@ -569,6 +640,8 @@ DEFAULT_INPLACE = [
     doctor_fix,
     member_rename,
     crypt_names_switch,
+    crossed_names,
+    held_name,
 ]
 
 # the livecd rescue flow (corrupt 4/4 + recover) is selectable by this name too.

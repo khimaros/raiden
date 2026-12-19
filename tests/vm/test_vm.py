@@ -63,6 +63,14 @@ def test_disk_serial_follows_the_image_not_the_slot():
     assert xml.index('dev="vdb"') < xml.index("raiden-vda")
 
 
+def test_initrd_builds_counts_generated_images():
+    from raiden_e2e.scenarios import _initrd_builds
+
+    line = "update-initramfs: Generating /boot/initrd.img-7.2.12+deb14-amd64\r\n"
+    assert _initrd_builds("noise\r\n" + line + "more\r\n" + line) == 2
+    assert _initrd_builds("noise\r\n") == 0
+
+
 def test_doctor_status_reads_the_table_row():
     from raiden_e2e.scenarios import _doctor_status
 

@@ -35,16 +35,19 @@ const CRYPTTAB_PATH: &str = "/etc/crypttab";
 const SYS_BLOCK: &str = "/sys/class/block";
 const LUKS_DM_UUID_PREFIX: &str = "CRYPT-LUKS";
 const INTEGRITY_SUFFIX: &str = "_dif";
+const RENAME_TMP_PREFIX: &str = "raiden-tmp-";
+const DM_MAPPER_DIR: &str = "/dev/mapper";
+const ALREADY_REBUILT: &str = "rebuilt by the earlier initramfs fix";
 
 /// which mirror set a uuid re-stamp targets.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum UuidKind {
     Boot,
     Esp,
 }
 
 /// a check whose failure can be auto-repaired by `doctor --fix`.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 enum Fix {
     /// write the boot-mirror kernel hook into the named kernel hook dir.
     BootHook(&'static str),
@@ -105,6 +108,11 @@ impl Fix {
             Fix::RecoverBundle => "install the raiden recovery hook and rebuild the initramfs",
             Fix::LuksBackup => "re-back-up the luks headers to /boot",
         }
+    }
+
+    /// whether this fix already rebuilds every initrd, covering a later Fix::Initrd.
+    fn rebuilds_initrds(&self) -> bool {
+        matches!(self, Fix::Crypttab | Fix::MemberIds | Fix::RecoverBundle)
     }
 }
 
@@ -235,8 +243,8 @@ pub fn run(cfg: &Config, verbose: bool, fix: bool, yes: bool, dry_run: bool) -> 
 /// mutation). honors --yes only in the wording: without it each step would prompt,
 /// with it each would run unattended.
 fn preview_fixes(checks: &[Check], layout: &Layout, yes: bool) {
-    let fixable: Vec<&Check> = checks.iter().filter(|c| c.fix.is_some()).collect();
-    if fixable.is_empty() {
+    let groups = fix_groups(checks);
+    if groups.is_empty() {
         eprintln!("doctor --fix: nothing to repair");
         return;
     }
@@ -249,13 +257,20 @@ fn preview_fixes(checks: &[Check], layout: &Layout, yes: bool) {
             "without --yes each step prompts first; decline to skip it."
         }
     );
-    for (i, c) in fixable.iter().enumerate() {
-        let fix = c.fix.as_ref().unwrap();
-        println!("[{}] {}: {}", i + 1, c.name, fix.action());
-        println!("    # {}", first_line(&c.detail));
-        for cmd in fix_commands(fix, layout) {
-            println!("    {cmd}");
+    let mut rebuilt = false;
+    for (i, (fix, rows)) in groups.iter().enumerate() {
+        println!("[{}] {}: {}", i + 1, checks[rows[0]].name, fix.action());
+        for found in group_details(checks, rows) {
+            println!("    # {found}");
         }
+        if *fix == Fix::Initrd && rebuilt {
+            println!("    ({ALREADY_REBUILT})");
+        } else {
+            for cmd in fix_commands(fix, layout) {
+                println!("    {cmd}");
+            }
+        }
+        rebuilt |= fix.rebuilds_initrds();
         println!();
     }
     eprintln!("re-run without --dry-run to apply.");
@@ -273,14 +288,16 @@ fn fix_commands(fix: &Fix, layout: &Layout) -> Vec<String> {
         Fix::Debconf => debconf_commands(),
         Fix::Fstab => vec!["append the missing /boot or /boot/efi UUID= entry to /etc/fstab".into()],
         Fix::Crypttab => {
-            let mut c = vec![format!(
-                "write {CRYPTTAB_PATH}: one entry per member, by its luks uuid"
-            )];
-            c.extend(
-                open_renames(layout)
+            let mut c = match rename_plan(&open_renames(layout), mapper_open) {
+                Ok(plan) => plan
                     .iter()
-                    .map(|(old, new)| format!("dmsetup rename {old} {new}")),
-            );
+                    .map(|(old, new)| format!("dmsetup rename {old} {new}"))
+                    .collect(),
+                Err(e) => vec![format!("(cannot preview: {e})")],
+            };
+            c.push(format!(
+                "write {CRYPTTAB_PATH}: one entry per member, by its luks uuid"
+            ));
             c.extend(refresh_commands(layout));
             c
         }
@@ -337,9 +354,11 @@ fn restamp_commands(kind: UuidKind, layout: &Layout) -> Vec<String> {
 }
 
 /// apply every available fix, mutating the check list in place so the printed
-/// table reflects the post-fix state. each fix is confirmed individually (--yes
-/// auto-accepts); a declined fix is left as-is and noted. a fix that errors leaves
-/// the original status and appends the error to the detail.
+/// table reflects the post-fix state. each distinct fix is confirmed once (--yes
+/// auto-accepts) and its result lands on every row it covers; a declined fix is
+/// left as-is and noted. a fix that errors leaves the original status and appends
+/// the error to the detail. a plain initrd rebuild is skipped once an earlier fix
+/// has rebuilt them.
 fn apply_fixes(
     checks: &mut [Check],
     cfg: &Config,
@@ -348,27 +367,62 @@ fn apply_fixes(
     yes: bool,
     stack: &dyn stack::Stack,
 ) -> Result<()> {
-    for c in checks.iter_mut() {
-        let Some(fix) = c.fix.clone() else {
-            continue;
-        };
-        let question = format!("{} ({}): {}?", c.name, first_line(&c.detail), fix.action());
-        if !prompt::confirm_or_yes(yes, &question)? {
-            c.detail = format!("{} (fix skipped)", c.detail);
+    let mut rebuilt = false;
+    for (fix, rows) in fix_groups(checks) {
+        if fix == Fix::Initrd && rebuilt {
+            for &i in &rows {
+                mark_fixed(&mut checks[i], ALREADY_REBUILT);
+            }
             continue;
         }
-        match apply_one(&fix, cfg, layout, verbose, stack) {
-            Ok(detail) => {
-                c.status = FIXED;
-                c.detail = detail;
-                c.fix = None;
+        let found = group_details(checks, &rows).join("; ");
+        let question = format!("{} ({found}): {}?", checks[rows[0]].name, fix.action());
+        if !prompt::confirm_or_yes(yes, &question)? {
+            for &i in &rows {
+                checks[i].detail = format!("{} (fix skipped)", checks[i].detail);
             }
-            Err(e) => {
-                c.detail = format!("{} (fix failed: {e})", c.detail);
+            continue;
+        }
+        let result = apply_one(&fix, cfg, layout, verbose, stack);
+        rebuilt |= result.is_ok() && fix.rebuilds_initrds();
+        for &i in &rows {
+            match &result {
+                Ok(detail) => mark_fixed(&mut checks[i], detail),
+                Err(e) => checks[i].detail = format!("{} (fix failed: {e})", checks[i].detail),
             }
         }
     }
     Ok(())
+}
+
+fn mark_fixed(check: &mut Check, detail: &str) {
+    check.status = FIXED;
+    check.detail = detail.to_string();
+    check.fix = None;
+}
+
+/// each distinct fix with the check rows it repairs, in first-seen order. several
+/// rows can need the same repair (one crypttab row per member, two rows that want
+/// the same initrd rebuild), and it only has to run once.
+fn fix_groups(checks: &[Check]) -> Vec<(Fix, Vec<usize>)> {
+    let mut groups: Vec<(Fix, Vec<usize>)> = Vec::new();
+    for (i, c) in checks.iter().enumerate() {
+        let Some(fix) = &c.fix else {
+            continue;
+        };
+        match groups.iter_mut().find(|(f, _)| f == fix) {
+            Some((_, rows)) => rows.push(i),
+            None => groups.push((fix.clone(), vec![i])),
+        }
+    }
+    groups
+}
+
+/// what a group of rows found, one line per row.
+fn group_details<'a>(checks: &'a [Check], rows: &[usize]) -> Vec<&'a str> {
+    rows.iter()
+        .map(|&i| first_line(&checks[i].detail))
+        .collect()
 }
 
 /// the first line of a possibly-multi-line detail, for compact prompts/rows.
@@ -521,17 +575,17 @@ fn fstab_fix(layout: &Layout) -> Result<String> {
     Ok("appended the missing fstab entry(ies)".into())
 }
 
-/// regenerate /etc/crypttab from the layout -- the stack's crypttab_regen, the same
-/// builder replace uses -- then bring the running mappings and every initrd in
-/// line with it: an initrd still carrying the old crypttab is what unlocks the
-/// next boot. None means an array-based crypttab (md_integrity), which a member
-/// change does not affect.
+/// bring the running mappings, /etc/crypttab and every initrd in line with the
+/// layout. crypttab comes from the stack's crypttab_regen, the same builder replace
+/// uses. the renames go first so a refused or failed rename leaves crypttab
+/// matching the initrds that unlock the next boot. None means an array-based
+/// crypttab (md_integrity), which a member change does not affect.
 fn crypttab_fix(layout: &Layout, stack: &dyn stack::Stack, verbose: bool) -> Result<String> {
     let Some(step) = stack.crypttab_regen(layout) else {
         return Ok("crypttab is array-based; nothing to regenerate".into());
     };
-    step.execute(None)?;
     let renamed = rename_open_mappings(layout)?;
+    step.execute(None)?;
     refresh_boot(layout, stack, verbose)?;
     Ok(format!(
         "regenerated {CRYPTTAB_PATH}, renamed {renamed} open mapping(s), rebuilt and verified the initramfs"
@@ -559,10 +613,42 @@ fn member_ids_fix(
 /// place). returns how many were renamed.
 fn rename_open_mappings(layout: &Layout) -> Result<usize> {
     let renames = open_renames(layout);
-    for (old, new) in &renames {
-        run_ok(&["dmsetup".into(), "rename".into(), old.clone(), new.clone()])?;
+    for (old, new) in rename_plan(&renames, mapper_open)? {
+        run_ok(&["dmsetup".into(), "rename".into(), old, new])?;
     }
     Ok(renames.len())
+}
+
+/// the dmsetup renames to run, in order, for a set of (open, wanted) names. a name
+/// another rename still holds goes through a temporary name, so crossed members
+/// can swap. a name held by anything else refuses the whole plan before it starts.
+fn rename_plan(
+    renames: &[(String, String)],
+    in_use: impl Fn(&str) -> bool,
+) -> Result<Vec<(String, String)>> {
+    let held_by_plan = |name: &str| renames.iter().any(|(old, _)| old == name);
+    if let Some((_, new)) = renames
+        .iter()
+        .find(|(_, new)| !held_by_plan(new) && in_use(new))
+    {
+        bail!("{new:?} is already open as a device outside the members");
+    }
+    let (crossed, direct): (Vec<_>, Vec<_>) = renames
+        .iter()
+        .cloned()
+        .partition(|(_, new)| held_by_plan(new));
+    let tmp = |new: &str| format!("{RENAME_TMP_PREFIX}{new}");
+    Ok(crossed
+        .iter()
+        .map(|(old, new)| (old.clone(), tmp(new)))
+        .chain(direct)
+        .chain(crossed.iter().map(|(_, new)| (tmp(new), new.clone())))
+        .collect())
+}
+
+/// whether a dm device is open under this name.
+fn mapper_open(name: &str) -> bool {
+    Path::new(DM_MAPPER_DIR).join(name).exists()
 }
 
 /// the (open name, wanted name) dm renames that bring every member in line with
@@ -1957,6 +2043,80 @@ mod tests {
             member_renames(&sys, "nvme0n1p3", "nvme0n1p3_crypt"),
             renames(&[])
         );
+    }
+
+    /// applies a plan to a set of open names the way dm does: the old name must be
+    /// open, the new name must be free.
+    fn apply_plan(open: &mut [String], plan: &[(String, String)]) {
+        for (old, new) in plan {
+            assert!(!open.contains(new), "{new} is taken");
+            let at = open.iter().position(|n| n == old);
+            open[at.unwrap_or_else(|| panic!("{old} is not open"))] = new.clone();
+        }
+    }
+
+    #[test]
+    fn crossed_names_swap_through_a_temporary_name() {
+        let wanted = renames(&[
+            ("b", "a"),
+            ("b_dif", "a_dif"),
+            ("a", "b"),
+            ("a_dif", "b_dif"),
+        ]);
+        let plan = rename_plan(&wanted, |_| true).unwrap();
+        let mut open: Vec<String> = ["a", "a_dif", "b", "b_dif"].map(String::from).to_vec();
+        apply_plan(&mut open, &plan);
+        // positions held: the device opened as "a" is now "b", and the reverse.
+        assert_eq!(open, ["b", "b_dif", "a", "a_dif"]);
+    }
+
+    #[test]
+    fn a_rename_chain_frees_each_name_before_it_is_reused() {
+        let plan = rename_plan(&renames(&[("a", "b"), ("b", "c")]), |n| n != "c").unwrap();
+        let mut open: Vec<String> = ["a", "b"].map(String::from).to_vec();
+        apply_plan(&mut open, &plan);
+        assert_eq!(open, ["b", "c"]);
+    }
+
+    #[test]
+    fn free_names_rename_directly() {
+        let wanted = renames(&[("a", "x"), ("b", "y")]);
+        assert_eq!(rename_plan(&wanted, |_| false).unwrap(), wanted);
+    }
+
+    #[test]
+    fn a_name_held_outside_the_plan_refuses_before_any_rename() {
+        let wanted = renames(&[("a", "x"), ("b", "y")]);
+        let err = rename_plan(&wanted, |n| n == "y").unwrap_err();
+        assert!(err.to_string().contains("\"y\""), "{err}");
+    }
+
+    #[test]
+    fn an_interrupted_swap_still_pairs_the_integrity_layer() {
+        // a temporary name keeps the <name>_dif pairing, so a re-run finishes it.
+        let tmp = format!("{RENAME_TMP_PREFIX}raiden0_crypt");
+        let dif = format!("{tmp}{INTEGRITY_SUFFIX}");
+        let sys = fake_sys("tmp", "vda3", &[(&dif, DIF_UUID), (&tmp, CRYPT_UUID)]);
+        assert_eq!(
+            member_renames(&sys, "vda3", "raiden0_crypt"),
+            renames(&[(&tmp, "raiden0_crypt"), (&dif, "raiden0_crypt_dif")])
+        );
+    }
+
+    #[test]
+    fn identical_fixes_group_into_one_apply() {
+        let warn = |name, fix| Check::warn(name, "x").with_fix(fix);
+        let checks = [
+            warn("crypttab", Fix::Crypttab),
+            Check::ok("luks headers", "fine"),
+            warn("crypttab", Fix::Crypttab),
+            warn("initrd", Fix::Initrd),
+            warn("initrd crypttab", Fix::Initrd),
+            warn("kernel hooks", Fix::BootHook("postinst.d")),
+            warn("kernel hooks", Fix::BootHook("postrm.d")),
+        ];
+        let rows: Vec<Vec<usize>> = fix_groups(&checks).into_iter().map(|(_, r)| r).collect();
+        assert_eq!(rows, [vec![0, 2], vec![3, 4], vec![5], vec![6]]);
     }
 
     #[test]

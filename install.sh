@@ -3,22 +3,25 @@
 # so installing on real hardware needs no rust toolchain. run as root (or set
 # RAIDEN_DEST to a writable path):
 #
-#   wget -qO- https://raw.githubusercontent.com/khimaros/raiden/main/install.sh | sh
+#   wget -qO- https://raw.githubusercontent.com/khimaros/raiden/master/install.sh | sh
 #
 # overrides: RAIDEN_VERSION=v0.2.0 (default: latest release), RAIDEN_DEST=/path.
 # the binary is the `make dist` artifact published on the github release page.
 set -eu
 
 REPO="khimaros/raiden"
-ASSET="raiden-x86_64-linux-musl"
 VERSION="${RAIDEN_VERSION:-latest}"
 DEST="${RAIDEN_DEST:-/usr/local/bin/raiden}"
 
 arch="$(uname -m)"
-if [ "$arch" != "x86_64" ]; then
-    echo "no prebuilt binary for $arch (only x86_64); build from source with 'make dist'." >&2
-    exit 1
-fi
+case "$arch" in
+    x86_64)  ASSET="raiden-x86_64-linux-musl" ;;
+    aarch64) ASSET="raiden-aarch64-linux-musl" ;;
+    *)
+        echo "no prebuilt binary for $arch (only x86_64 and aarch64); build from source with 'make dist'." >&2
+        exit 1
+        ;;
+esac
 
 if [ "$VERSION" = "latest" ]; then
     url="https://github.com/$REPO/releases/latest/download/$ASSET"

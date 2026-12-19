@@ -21,11 +21,16 @@ exercise -- a real `make test-vm` run validates the full path end to end.
 
 ## releases
 
-tag `vX.Y.Z` (matching the `Cargo.toml` version) and push it, or publish a release
-from the github ui. the release workflow (`.github/workflows/release.yml`) then
-runs `make dist` and attaches `raiden-x86_64-linux-musl` (plus its `.sha256`) to
-that release. cutting the tag is a maintainer action; CI never mutates version
-control.
+bump `Cargo.toml` and `Cargo.lock` with `make bump` (file-only, defaults to a
+minor bump with patch reset to 0; override with `LEVEL=patch|minor|major` or
+`VERSION=X.Y.Z`), review `git diff` and run `make precommit`, then commit and
+push the matching `vX.Y.Z` tag. `raiden --version` reports `CARGO_PKG_VERSION`,
+and the release workflow (`.github/workflows/release.yml`) fails fast if the
+pushed tag does not match `Cargo.toml`. on a valid tag, it builds static linux
+musl binaries for `x86_64` and `aarch64` via `make package`, writes a sorted
+`SHA256SUMS` file, and publishes reap-compatible `.tar.gz` archives alongside
+the bare `raiden-<arch>-linux-musl` binaries used by `install.sh`. cutting the
+tag is a maintainer action; CI never mutates version control.
 
 ## before committing
 
@@ -33,8 +38,16 @@ control.
 make precommit
 ```
 
-this runs formatting, clippy, the unit tests, and a build. fix everything it
-reports before committing. never mutate version control on the user's behalf.
+this runs formatting, clippy, the unit tests, the release workflow validation
+test, and a build. fix everything it reports before committing. never mutate
+version control on the user's behalf.
+
+```
+make clean-build     # cargo output and python caches
+make clean-intermediates  # cargo output but the release binaries
+make clean-deps      # the test venvs under tests/
+make clean           # both; tests/vm/reports is never touched
+```
 
 ## testing
 
