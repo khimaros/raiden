@@ -6,12 +6,13 @@
 make
 ```
 
-this runs `cargo build`. the toolchain is pinned in `mise.toml`; with mise
-installed, `mise install` provisions rust and the python used by the e2e tests.
+this runs `cargo build --release`. the toolchain is pinned in `mise.toml`; with
+mise installed, `mise install` provisions rust and the python used by the e2e
+tests.
 
-`make dist` builds the fully static binary shipped to live environments (the
-asset `install.sh` downloads). it needs the musl target once:
-`rustup target add x86_64-unknown-linux-musl`.
+`make release` builds and packages the fully static musl archive + `SHA256SUMS`
+into `dist/` (the asset `reap` and `install.sh` download). it needs the musl
+target once: `rustup target add x86_64-unknown-linux-musl`.
 
 the two live-environment entrypoints are `install.sh` (download the static
 binary) and `livecd.sh` (the guided driver: install screen, fetch raiden, run
@@ -28,9 +29,10 @@ push the matching `vX.Y.Z` tag. `raiden --version` reports `CARGO_PKG_VERSION`,
 and the release workflow (`.github/workflows/release.yml`) fails fast if the
 pushed tag does not match `Cargo.toml`. on a valid tag, it builds static linux
 musl binaries for `x86_64` and `aarch64` via `make package`, writes a sorted
-`SHA256SUMS` file, and publishes reap-compatible `.tar.gz` archives alongside
-the bare `raiden-<arch>-linux-musl` binaries used by `install.sh`. cutting the
-tag is a maintainer action; CI never mutates version control.
+`SHA256SUMS` file, prepends `.github/release-notes.md` above generated notes,
+and publishes reap-compatible `.tar.gz` archives (which `install.sh` also
+verifies and extracts). cutting the tag is a maintainer action; CI never
+mutates version control.
 
 ## before committing
 

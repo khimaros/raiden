@@ -13,7 +13,10 @@ import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = REPO / ".github/workflows/release.yml"
+RELEASE_NOTES = REPO / ".github/release-notes.md"
 MAKEFILE = REPO / "Makefile"
+MISE_TOML = REPO / "mise.toml"
+INSTALL_SH = REPO / "install.sh"
 CARGO_TOML = REPO / "Cargo.toml"
 BUILD_RS = REPO / "build.rs"
 CLI_RS = REPO / "src/cli.rs"
@@ -106,6 +109,37 @@ class ReleaseWorkflowTest(unittest.TestCase):
         packaging = self.text + "\n" + self.makefile
         self.assertIn(".tar.gz", packaging)
         self.assertIn("link-self-contained=yes", packaging)
+        # do not ship duplicate bare binaries alongside .tar.gz for the same arch,
+        # which causes `reap install github.com/khimaros/raiden` to fail with a 2-asset match
+        self.assertNotIn("linux-musl\"", self.makefile)
+        install_sh = INSTALL_SH.read_text(encoding="utf-8")
+        self.assertIn("SHA256SUMS", install_sh)
+        self.assertIn(".tar.gz", install_sh)
+
+    def test_release_notes_template_and_publish_wiring(self):
+        self.assertTrue(RELEASE_NOTES.is_file(), ".github/release-notes.md is required")
+        notes = RELEASE_NOTES.read_text(encoding="utf-8")
+        self.assertTrue(notes.isascii(), ".github/release-notes.md must be ASCII only")
+        self.assertIsNone(LOCAL_PATH.search(notes), "release notes must not contain local home paths")
+        self.assertIn("## install", notes)
+        self.assertIn("reap install github.com/khimaros/raiden", notes)
+        self.assertIn("SHA256SUMS", notes)
+        self.assertIn("## quick start", notes)
+
+        publish = self.text.split("\n  publish:", 1)[1]
+        self.assertIn("actions/checkout@", publish, "publish job must checkout .github/release-notes.md")
+        self.assertIn(".github/release-notes.md", publish)
+        self.assertIn('--notes "$(cat .github/release-notes.md)" --generate-notes', publish)
+
+    def test_mise_pins_exact_versions(self):
+        mise_text = MISE_TOML.read_text(encoding="utf-8")
+        self.assertNotIn('"latest"', mise_text, "pin exact verified versions in mise.toml")
+
+    def test_makefile_canonical_targets_and_deps(self):
+        for target in ("build", "lint", "test", "test-e2e", "precommit", "bump", "release", "clean", "clean-intermediates"):
+            self.assertRegex(self.makefile, rf"(?m)^{re.escape(target)}:", f"missing target {target}")
+        self.assertRegex(self.makefile, r"(?m)^release:.*\bpackage\b.*\bchecksums\b")
+        self.assertRegex(self.makefile, r"(?m)^precommit:.*\blint\b.*\bbuild\b.*\btest\b")
 
     def test_uses_cargo_pkg_version_without_build_rs_override(self):
         self.assertFalse(BUILD_RS.exists(), "do not override version with build.rs git-describe")

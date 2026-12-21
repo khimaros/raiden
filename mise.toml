@@ -1,5 +1,7 @@
 # deterministic toolchain for raiden. run `mise install` to provision.
 [tools]
-rust = "1.95"
-python = "3.13"
-uv = "latest"
+rust = "1.100.1"
+python = "3.15.3"
+uv = "0.14.0"
+vhs = "2.0.1"
+ttyd = "1.7.7"
